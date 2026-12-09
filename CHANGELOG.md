@@ -8,6 +8,10 @@ Patch = wording refinements, fixes, new sources, and new bullets/gaps/enrichment
 
 ## [Unreleased]
 
+- Refined §C12 tool selection for calendar scheduling and ignore-aware repository walks; added config reload after replace-by-rename saves.
+
+**Net tooling state.** The fixture suite has 500 controls.
+
 ## [0.9.0] — 2026-11-15
 
 ### Release summary
