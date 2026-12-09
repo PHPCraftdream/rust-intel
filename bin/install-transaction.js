@@ -4,7 +4,9 @@
 // prepared completely beside the destination, then the old owned paths are moved to a backup
 // before the staged paths are moved into place.  A failed replacement restores that backup.
 
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 function exists(value) {
@@ -36,7 +38,144 @@ function failAfter() {
 function abruptAbort(boundary) {
   const log = process.env.RUST_INTEL_INSTALL_ABORT_LOG;
   if (log) fs.appendFileSync(log, `${boundary}\n`, 'utf8');
+  if (process.env.RUST_INTEL_INSTALL_PAUSE_AT === boundary) pauseAtBoundary();
   if (process.env.RUST_INTEL_INSTALL_ABORT_AT === boundary) process.exit(86);
+}
+
+// Test-only: hold a live transaction at a boundary so a harness can start a second process
+// against the same target.  Signals readiness by writing PAUSE_FILE, resumes once
+// `${PAUSE_FILE}.release` exists.
+function pauseAtBoundary() {
+  const ready = process.env.RUST_INTEL_INSTALL_PAUSE_FILE;
+  if (!ready) throw new Error('RUST_INTEL_INSTALL_PAUSE_AT requires RUST_INTEL_INSTALL_PAUSE_FILE');
+  fs.writeFileSync(ready, `${process.pid}\n`);
+  const release = `${ready}.release`;
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 120_000;
+  while (!fs.existsSync(release)) {
+    if (Date.now() > deadline) throw new Error('installer pause was not released within 120 s');
+    Atomics.wait(cell, 0, 0, 50);
+  }
+}
+
+// One lock and one transaction namespace per target.  The key is derived from the canonical
+// owned inventory, so install and uninstall of one target share it, and targets that share a
+// transaction parent never read, recover or block each other's journals.
+function canonicalPath(value) {
+  let current = path.resolve(value);
+  const tail = [];
+  while (!fs.existsSync(current)) {
+    tail.unshift(path.basename(current));
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  const resolved = path.join(fs.existsSync(current) ? fs.realpathSync.native(current) : current, ...tail);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function targetKey(owned) {
+  return crypto.createHash('sha256').update(owned.map(canonicalPath).join('\n')).digest('hex').slice(0, 16);
+}
+
+function readLock(lockFile) {
+  let text;
+  try {
+    text = fs.readFileSync(lockFile, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  }
+  try {
+    const holder = JSON.parse(text);
+    if (holder && Number.isInteger(holder.pid) && holder.pid > 0 &&
+        typeof holder.host === 'string' && typeof holder.token === 'string') return holder;
+  } catch (error) { /* partial or foreign content: unknown holder */ }
+  return null;
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// Publishes the lock with its complete content in one step (hard link of a written file); a
+// filesystem without hard links falls back to exclusive create.
+function createLockFile(lockFile, content) {
+  const temporary = `${lockFile}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(temporary, content, { mode: 0o600 });
+  try {
+    fs.linkSync(temporary, lockFile);
+    return true;
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    if (!['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV', 'EINVAL'].includes(error.code)) throw error;
+    let fd;
+    try {
+      fd = fs.openSync(lockFile, 'wx', 0o600);
+    } catch (openError) {
+      if (openError.code === 'EEXIST') return false;
+      throw openError;
+    }
+    try {
+      fs.writeFileSync(fd, content);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return true;
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+function lockBusy(lockFile, holder, label) {
+  const who = holder ? `pid ${holder.pid} on ${holder.host}` : 'an unidentified process';
+  return new Error(`another rust-intel install or uninstall holds the lock for ${label} (${who}); ` +
+    `retry after it finishes, or delete ${lockFile} if no installer is running`);
+}
+
+// Held from before recovery until after the last cleanup step.  A lock whose holder exited
+// without releasing it (a crash) is taken over only after the moved-aside file is confirmed to be
+// the one judged stale.
+function acquireTargetLock(transactionParent, key, label) {
+  const lockFile = path.join(transactionParent, `.rust-intel-lock-${key}`);
+  const token = crypto.randomBytes(16).toString('hex');
+  const content = `${JSON.stringify({ pid: process.pid, host: os.hostname(), token })}\n`;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (createLockFile(lockFile, content)) return { lockFile, token };
+    const holder = readLock(lockFile);
+    if (holder === undefined) continue;
+    if (!holder || holder.host !== os.hostname() || processAlive(holder.pid)) throw lockBusy(lockFile, holder, label);
+    const aside = `${lockFile}.stale-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      fs.renameSync(lockFile, aside);
+    } catch (error) {
+      if (error.code === 'ENOENT') continue;
+      throw error;
+    }
+    const moved = readLock(aside);
+    if (moved && moved.token === holder.token) {
+      fs.rmSync(aside, { force: true });
+      continue;
+    }
+    // A live process replaced the stale lock between the read and the rename: put it back.
+    try { fs.linkSync(aside, lockFile); } catch (error) { /* a newer holder already exists */ }
+    fs.rmSync(aside, { force: true });
+    throw lockBusy(lockFile, moved, label);
+  }
+  throw lockBusy(lockFile, readLock(lockFile) || null, label);
+}
+
+function releaseTargetLock({ lockFile, token }) {
+  try {
+    const holder = readLock(lockFile);
+    if (holder && holder.token === token) fs.rmSync(lockFile, { force: true });
+  } catch (error) { /* release must not mask the operation's own result */ }
 }
 
 function mkdirParent(value) {
@@ -58,11 +197,34 @@ function missingAncestorDirectories(destination) {
   return missing;
 }
 
+function comparablePath(value) {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+// The only directories an install can create are ancestors of its owned destinations.
+function ownedAncestors(owned) {
+  const result = new Set();
+  for (const destination of owned) {
+    let current = path.dirname(path.resolve(destination));
+    for (;;) {
+      result.add(comparablePath(current));
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  return result;
+}
+
 // rmdir only: a container that is no longer empty (or already gone) is left untouched, so
-// content created by anyone else can never be deleted through this path.
-function removeCreatedDirectories(entries) {
+// content created by anyone else can never be deleted through this path.  An entry that is not
+// an ancestor of an owned destination (a damaged manifest or journal) is skipped.
+function removeCreatedDirectories(entries, owned) {
   if (!Array.isArray(entries)) return;
+  const allowed = ownedAncestors(owned);
   for (const entry of entries) {
+    if (typeof entry !== 'string' || !allowed.has(comparablePath(entry))) continue;
     try { fs.rmdirSync(entry); } catch (error) { /* empty-dir cleanup is best effort */ }
   }
 }
@@ -131,8 +293,12 @@ function validateJournal(journal, transaction, owned) {
       throw new Error(`installer transaction backup is outside its backup root at record ${index}: ${transaction}`);
     }
   });
-  if (journal.createdDirectories !== undefined && (!Array.isArray(journal.createdDirectories) || journal.createdDirectories.some((entry) => typeof entry !== 'string'))) {
-    throw new Error(`invalid installer transaction createdDirectories: ${transaction}`);
+  if (journal.createdDirectories !== undefined) {
+    const allowed = ownedAncestors(owned);
+    if (!Array.isArray(journal.createdDirectories) ||
+        journal.createdDirectories.some((entry) => typeof entry !== 'string' || !allowed.has(comparablePath(entry)))) {
+      throw new Error(`invalid installer transaction createdDirectories: ${transaction}`);
+    }
   }
   return journal;
 }
@@ -230,15 +396,32 @@ function recoverTransaction(transaction, owned) {
   if (unresolved.length) {
     throw new Error(`unfinished installer transaction requires recovery: ${transaction}\n${unresolved.join('\n')}`);
   }
-  removeCreatedDirectories(journal.createdDirectories);
+  removeCreatedDirectories(journal.createdDirectories, owned);
   remove(transaction);
 }
 
-function recoverTransactions(transactionParent, owned) {
+const KEYED_TRANSACTION = /^\.rust-intel-tx-([0-9a-f]{16})-/;
+
+// Transactions written before per-target keys (0.9.0 and earlier) carry no key in their name;
+// one is recovered here only when its journal names this target's first owned path.
+function recoverLegacyTransaction(transaction, owned) {
+  const journalFile = path.join(transaction, 'journal.json');
+  if (pathExists(journalFile)) {
+    let journal = null;
+    try { journal = readJournal(journalFile); } catch (error) { /* validated by recoverTransaction */ }
+    const first = journal && Array.isArray(journal.records) ? journal.records[0] : undefined;
+    if (first && typeof first.destination === 'string' && first.destination !== owned[0]) return;
+  }
+  recoverTransaction(transaction, owned);
+}
+
+function recoverTransactions(transactionParent, owned, key) {
   for (const entry of fs.readdirSync(transactionParent, { withFileTypes: true })) {
-    if (entry.isDirectory() && entry.name.startsWith('.rust-intel-tx-')) {
-      recoverTransaction(path.join(transactionParent, entry.name), owned);
-    }
+    if (!entry.isDirectory() || !entry.name.startsWith('.rust-intel-tx-')) continue;
+    const transaction = path.join(transactionParent, entry.name);
+    const keyed = KEYED_TRANSACTION.exec(entry.name);
+    if (!keyed) recoverLegacyTransaction(transaction, owned);
+    else if (keyed[1] === key) recoverTransaction(transaction, owned);
   }
 }
 
@@ -249,16 +432,28 @@ function recoverTransactions(transactionParent, owned) {
  * @param {Array<{destination:string, staged:string}>} options.replacements
  * @param {Array<string>} options.removals paths owned by this installer
  * @param {(stageRoot:string)=>void} options.prepare creates and validates all staged outputs
+ * @param {()=>void} [options.afterCommit] cleanup that must still run under the target lock
  */
-function atomicInstall({ transactionParent, replacements, removals, prepare }) {
+function atomicInstall({ transactionParent, replacements, removals, prepare, afterCommit }) {
   fs.mkdirSync(transactionParent, { recursive: true });
   // Keep the journal inventory operation-independent: replacement destinations come first and
   // removals follow in their declared order. Install and uninstall must be able to recover each
   // other's interrupted transaction without rebinding positional records to different paths.
   const allOwned = [...replacements.map((entry) => entry.destination), ...removals];
   const uniqueOwned = [...new Set(allOwned)];
-  recoverTransactions(transactionParent, uniqueOwned);
-  const transaction = fs.mkdtempSync(path.join(transactionParent, '.rust-intel-tx-'));
+  const key = targetKey(uniqueOwned);
+  const lock = acquireTargetLock(transactionParent, key, uniqueOwned[0]);
+  try {
+    recoverTransactions(transactionParent, uniqueOwned, key);
+    runTransaction(transactionParent, key, uniqueOwned, replacements, prepare);
+    if (afterCommit) afterCommit();
+  } finally {
+    releaseTargetLock(lock);
+  }
+}
+
+function runTransaction(transactionParent, key, uniqueOwned, replacements, prepare) {
+  const transaction = fs.mkdtempSync(path.join(transactionParent, `.rust-intel-tx-${key}-`));
   const backupRoot = path.join(transaction, 'backup');
   // Build the complete owned inventory before the first journal publication.  A restart after
   // that publication must always have a structurally valid record set to validate and recover.
@@ -388,7 +583,7 @@ function atomicInstall({ transactionParent, replacements, removals, prepare }) {
     }
     journal.phase = 'rolled-back';
     durableWrite(journalFile, journal);
-    removeCreatedDirectories(journal.createdDirectories);
+    removeCreatedDirectories(journal.createdDirectories, uniqueOwned);
     remove(transaction);
     throw error;
   }

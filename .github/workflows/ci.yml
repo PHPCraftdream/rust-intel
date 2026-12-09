@@ -54,13 +54,16 @@ jobs:
               *) echo "$EVENT_NAME event"; return 0 ;;
             esac
             if [ -z "$base" ] || [ -z "${base//0/}" ]; then echo 'no base commit'; return 0; fi
-            if ! changes="$(git diff --no-renames --name-status "$base" HEAD)"; then
+            # core.quotePath=false prints non-ASCII names raw; a name git still quotes (control
+            # characters, a double quote or a backslash) cannot be matched by prefix and counts.
+            if ! changes="$(git -c core.quotePath=false diff --no-renames --name-status "$base" HEAD)"; then
               echo "base commit $base is unavailable"; return 0
             fi
             # Installer code, its harness, this workflow and the manifests always count. Under the
             # installed trees only content edits are neutral: an added, deleted or retyped file
             # changes the installers' inventories.
             matched="$(printf '%s\n' "$changes" | awk -F '\t' '
+              $2 ~ /^"/ { print; next }
               $2 ~ /^(rust-cc-[^\/]+|bin\/.+|dev\/(test-installer-recovery|snapshot-install)\.mjs|\.github\/workflows\/ci\.yml|package\.json|\.claude-plugin\/.+|\.codex-plugin\/.+|\.gitattributes)$/ { print; next }
               $1 != "M" && $2 ~ /^(skill|skills|commands)\// { print }')"
             if [ -n "$matched" ]; then printf 'installer inputs changed:\n%s\n' "$matched"; return 0; fi
@@ -365,6 +368,7 @@ jobs:
             done
           done
           node "$helper" --foreign-preserve "$SURFACE"
+          if [[ "$SURFACE" == node-* ]]; then node "$helper" --concurrency "$SURFACE"; fi
 
   node-floor:
     name: Node.js 24.0.0 floor

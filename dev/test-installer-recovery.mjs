@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const args = process.argv.slice(2);
 // round-53 P1-01: install -> add unrelated foreign content inside a container the install
@@ -16,12 +16,24 @@ const args = process.argv.slice(2);
 // created container, and supplies stdin input), so it takes its own minimal argv shape rather
 // than reusing operation/mode/boundary.
 const foreignPreserveMode = args[0] === '--foreign-preserve';
+// A second process against the same target while a transaction is live, and an install beside a
+// neighbouring target's interrupted transaction (Node installers only: they share one
+// transaction parent between targets).
+const concurrencyMode = args[0] === '--concurrency';
 const listMode = args[0] === '--list';
 const crossMode = args[0] === '--cross' || args[4] === 'cross';
 const commandArgs = args[0] === '--list' || args[0] === '--cross' ? args.slice(1) : args;
 const validSurfaces = new Set(['node-claude', 'node-codex', 'bash', 'powershell']);
 let surface, operation, mode, boundary;
-if (foreignPreserveMode) {
+if (concurrencyMode) {
+  surface = args[1];
+  operation = 'install';
+  mode = 'upgrade';
+  if (args.length !== 2 || !['node-claude', 'node-codex'].includes(surface)) {
+    console.error('usage: node dev/test-installer-recovery.mjs --concurrency <node-claude|node-codex>');
+    process.exit(2);
+  }
+} else if (foreignPreserveMode) {
   surface = args[1];
   if (args.length !== 2 || !validSurfaces.has(surface)) {
     console.error('usage: node dev/test-installer-recovery.mjs --foreign-preserve <surface>');
@@ -89,8 +101,8 @@ function ownedPaths(target) {
 // installer surface: both operation prefixes must remain checked even when the case exercises
 // only one operation.
 const EXPECTED_TRANSACTION_PREFIXES = Object.freeze({
-  'node-claude': Object.freeze(['.rust-intel-tx-']),
-  'node-codex': Object.freeze(['.rust-intel-tx-']),
+  'node-claude': Object.freeze(['.rust-intel-tx-', '.rust-intel-lock-']),
+  'node-codex': Object.freeze(['.rust-intel-tx-', '.rust-intel-lock-']),
   bash: Object.freeze(['.rust-intel-bash-tx.', '.rust-intel-bash-uninstall.']),
   powershell: Object.freeze(['.rust-intel-ps-tx-', '.rust-intel-ps-uninstall-']),
 });
@@ -382,6 +394,13 @@ try {
     const foreignFile = path.join(foreignContainer, 'SKILL.md');
     write(foreignFile, 'do not delete me\n');
     if (!present(foreignFile)) throw new Error(`${surface} foreign-preserve: setup failed to create foreign file at ${foreignFile}`);
+    // An empty foreign directory named in a damaged created-dirs manifest is not an ancestor of
+    // any owned path, so the Node uninstall must leave it alone.
+    const foreignEmpty = path.join(target, 'foreign-empty');
+    if (surface === 'node-claude') {
+      fs.mkdirSync(foreignEmpty);
+      fs.appendFileSync(path.join(target, 'skills', 'rust-intel', '.rust-intel-created-dirs'), 'foreign-empty\n');
+    }
     // Answer every possible confirmation prompt with an affirmative Y — this is the round-53
     // P1-01 repro itself: Remove-Item without -Recurse on a nonempty directory does not simply
     // fail, it raises a "...has children... Recurse?" confirmation, and an available Y silently
@@ -393,7 +412,74 @@ try {
     if (!present(foreignFile)) {
       throw new Error(`${surface} foreign-preserve: uninstall deleted a foreign, unrelated skill/file that was never owned by rust-intel (round-53 P1-01 regression) — expected ${foreignFile} to survive`);
     }
+    if (surface === 'node-claude' && !present(foreignEmpty)) {
+      throw new Error(`${surface} foreign-preserve: uninstall removed ${foreignEmpty}, a manifest entry outside the owned paths' ancestors`);
+    }
     console.log(`${surface} foreign-preserve: PASS (foreign content at ${foreignFile} survived install -> uninstall with an affirmative answer available on stdin)`);
+  } else if (concurrencyMode) {
+    const expectedTarget = path.join(root, 'expected target');
+    const target = path.join(root, 'locked target');
+    const neighbour = path.join(root, 'neighbour target');
+    fixture(expectedTarget);
+    assertStatus(run(expectedTarget), 0, `${surface} concurrency clean oracle`);
+    const expected = snapshot(expectedTarget);
+    fixture(target);
+    const sibling = unrelatedSibling(target);
+    const liveDestination = ownedPaths(target)[0];
+    const oldSkill = fs.readFileSync(path.join(liveDestination, 'SKILL.md'), 'utf8');
+    const transactions = () => fs.readdirSync(root).filter((name) => name.startsWith('.rust-intel-tx-'));
+
+    // 1. A live transaction, paused after its first replacement rename, must not be rolled back by
+    //    a second process; the second process must refuse instead of recovering it.
+    const ready = path.join(root, 'pause-ready');
+    const [executable, processArgs, variables] = command(target, 'install');
+    const pausedEnv = { ...process.env, ...variables, RUST_INTEL_INSTALL_PAUSE_AT: 'after-replacement-rename-0', RUST_INTEL_INSTALL_PAUSE_FILE: ready };
+    delete pausedEnv.RUST_INTEL_INSTALL_ABORT_AT;
+    delete pausedEnv.RUST_INTEL_INSTALL_FAIL_AFTER;
+    const paused = spawn(executable, processArgs, { cwd: repo, env: pausedEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    let pausedOutput = '';
+    paused.stdout.on('data', (chunk) => { pausedOutput += chunk; });
+    paused.stderr.on('data', (chunk) => { pausedOutput += chunk; });
+    const pausedExit = new Promise((resolve) => paused.on('close', (code, signal) => resolve({ code, signal })));
+    try {
+      const deadline = Date.now() + 60_000;
+      const tick = new Int32Array(new SharedArrayBuffer(4));
+      while (!present(ready)) {
+        if (paused.exitCode !== null) throw new Error(`${surface} concurrency: paused installer exited early (${paused.exitCode})\n${pausedOutput}`);
+        if (Date.now() > deadline) throw new Error(`${surface} concurrency: paused installer never reached its boundary\n${pausedOutput}`);
+        Atomics.wait(tick, 0, 0, 50);
+      }
+      const liveTransactions = transactions();
+      if (liveTransactions.length !== 1) throw new Error(`${surface} concurrency: expected one live transaction, found ${liveTransactions.join(', ')}`);
+      for (const operationName of ['install', 'uninstall']) {
+        const second = run(target, undefined, undefined, operationName);
+        if (second.result.status === 0) throw new Error(`${surface} concurrency: a second ${operationName} ran while a transaction was live`);
+        if (!/holds the lock/.test(second.result.stderr)) throw new Error(`${surface} concurrency: second ${operationName} failed for another reason\n${second.result.stderr}`);
+        if (JSON.stringify(transactions()) !== JSON.stringify(liveTransactions)) throw new Error(`${surface} concurrency: second ${operationName} touched the live transaction`);
+        if (!present(liveDestination) || fs.readFileSync(path.join(liveDestination, 'SKILL.md'), 'utf8') === oldSkill) {
+          throw new Error(`${surface} concurrency: second ${operationName} rolled back the live replacement`);
+        }
+      }
+    } finally {
+      fs.writeFileSync(`${ready}.release`, '');
+    }
+    const resumed = await pausedExit;
+    if (resumed.code !== 0) throw new Error(`${surface} concurrency: paused installer failed after release (${resumed.code ?? resumed.signal})\n${pausedOutput}`);
+    if (snapshot(target) !== expected) throw new Error(`${surface} concurrency: live install did not finish as a clean install`);
+
+    // 2. An interrupted transaction of a neighbouring target in the same parent must neither block
+    //    this target nor be recovered by it; its own restart still recovers it.
+    fixture(neighbour);
+    const interrupted = run(neighbour, 'after-backup-rename-0');
+    assertStatus(interrupted, 86, `${surface} concurrency neighbour interruption`);
+    const neighbourTransactions = transactions();
+    if (neighbourTransactions.length !== 1) throw new Error(`${surface} concurrency: expected the neighbour's interrupted transaction, found ${neighbourTransactions.join(', ')}`);
+    assertStatus(run(target), 0, `${surface} concurrency install beside an interrupted neighbour`);
+    if (JSON.stringify(transactions()) !== JSON.stringify(neighbourTransactions)) throw new Error(`${surface} concurrency: the neighbour's transaction was recovered by another target`);
+    assertStatus(run(neighbour), 0, `${surface} concurrency neighbour restart`);
+    if (snapshot(neighbour) !== expected) throw new Error(`${surface} concurrency: neighbour restart did not produce a clean install`);
+    assertCleanTransactionParent(target, sibling);
+    console.log(`${surface} concurrency: PASS (live transaction kept under lock; neighbour journal neither blocked nor recovered)`);
   } else if (listMode) {
     const target = path.join(root, 'inventory target');
     fixture(target);

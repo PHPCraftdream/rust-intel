@@ -421,7 +421,7 @@ const coverageBlock = coverageStart >= 0 && orchestrationEnd > coverageStart
   ? workflow.slice(coverageStart, orchestrationEnd + 1).replace(/\r\n?/g, '\n')
   : '';
 // SHA-256 of the canonical coverage-production block in skill/audit-project.workflow.js.
-const canonicalCoverageProductionSha256 = '2d635a082a92d0364c86726e038daf90c02d1bce0a4f684c7c0c20994e2dd331';
+const canonicalCoverageProductionSha256 = 'd86d0c9c09f3233ffc469ad165fd4bfa43a7800842fba325ee18357cc888316f';
 if (coverageStartDeclarations.length !== 1 || orchestrationDeclarations.length !== 1 || !coverageBlock
   || createHash('sha256').update(coverageBlock, 'utf8').digest('hex') !== canonicalCoverageProductionSha256) {
   errors.push('workflow coverage-production block must match the canonical reachable implementation from dropped through orchestrationComplete');
@@ -1957,6 +1957,44 @@ for (const range of contractRanges) {
     seen.get(signature.key).lines.push(i + 1);
   }
   for (const entry of seen.values()) if (entry.lines.length > 1) errors.push(`skill/SKILL.md: duplicate code-pattern trigger rows for [${entry.display}] at lines ${entry.lines.join(', ')}`);
+}
+
+// The audit workflow checks each slicer answer against SLICE_ROW_COUNTS: per sphere file, the
+// number of phrase-trigger and code-pattern rows whose Activates cell names one of its categories.
+// Recompute them here so the workflow's expectation always follows SKILL.md's two tables.
+const canonicalSliceRowCounts = new Map([...workflowModuleCategories.keys()].map((file) => [file, [0, 0]]));
+for (const range of contractRanges) {
+  const column = range.contract.name === 'prompt-trigger' ? 0 : 1;
+  for (let i = range.delimiterIndex + 1; i < range.bodyEnd; i += 1) {
+    if (tableFenceMask[i] || /^[ \t]*$/.test(skillSource[i])) continue;
+    const row = contractRow(skillSource[i]);
+    if (row.cells.length !== range.contract.width) continue;
+    const ids = new Set([...row.cells[1].matchAll(/§([A-F]\d+[a-z]?)/g)].map((match) => match[1]));
+    for (const [file, categories] of workflowModuleCategories) {
+      if ([...ids].some((id) => categories.has(id))) canonicalSliceRowCounts.get(file)[column] += 1;
+    }
+  }
+}
+const sliceCountsMatch = workflow.replace(/\r\n?/g, '\n').match(/^const SLICE_ROW_COUNTS = Object\.freeze\(\{\n([\s\S]*?)^\}\);$/m);
+if (!sliceCountsMatch) {
+  errors.push('workflow must declare SLICE_ROW_COUNTS as one top-level Object.freeze({ ... }); literal');
+} else {
+  const declared = new Map();
+  for (const line of sliceCountsMatch[1].split('\n')) {
+    if (!line.trim()) continue;
+    const entry = line.match(/^ {2}'([a-z0-9-]+\.md)': \[(\d+), (\d+)\],$/);
+    if (!entry || declared.has(entry[1])) {
+      errors.push(`workflow SLICE_ROW_COUNTS has an unsupported or duplicate line: ${line.trim()}`);
+      continue;
+    }
+    declared.set(entry[1], [Number(entry[2]), Number(entry[3])]);
+  }
+  for (const [file, [phrase, code]] of canonicalSliceRowCounts) {
+    const got = declared.get(file);
+    if (!got) errors.push(`workflow SLICE_ROW_COUNTS is missing ${file} (SKILL.md gives [${phrase}, ${code}])`);
+    else if (got[0] !== phrase || got[1] !== code) errors.push(`workflow SLICE_ROW_COUNTS for ${file} is [${got.join(', ')}]; SKILL.md's trigger tables give [${phrase}, ${code}]`);
+  }
+  for (const file of declared.keys()) if (!canonicalSliceRowCounts.has(file)) errors.push(`workflow SLICE_ROW_COUNTS lists ${file}, which is not a MODULES sphere file`);
 }
 
 // Regression cases for the SemVer check itself — a loose regex here would silently let a

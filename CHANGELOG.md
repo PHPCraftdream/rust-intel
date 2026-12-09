@@ -9,8 +9,13 @@ Patch = wording refinements, fixes, new sources, and new bullets/gaps/enrichment
 ## [Unreleased]
 
 - Refined §C12 tool selection for calendar scheduling and ignore-aware repository walks; added config reload after replace-by-rename saves.
+- `serde_json` ≥ 1.0.157 in Version pins, for three advisories published 2026-12-06: a `RawValue` key that re-parsed nested text with a fresh depth budget (stack overflow from untrusted JSON, RUSTSEC-2026-0650), a `RawValue` taken from a `Map` without validation (RUSTSEC-2026-0649), and undefined behavior on a non-ASCII key in a `bool`-keyed map (RUSTSEC-2026-0659). §B7 no longer says parsing from text is always depth-bounded, and asks a hand-written parser to apply its depth budget on the path that skips unknown fields too. §B20 says to fix the `bool`-key case by upgrading, not by parsing through `Value`, which collapses repeated keys.
+- Corrected the `cap-std`/`cap-primitives` affected range for GHSA-hp8f-xmx4-4qrg: versions below 3.4.6 and 4.0.0–4.0.2, not "≤ 4.0.2", which included the patched 3.4.6.
+- Node installers: one lock per target, held from recovery through the last cleanup step, and transaction directories named by target. A second install or uninstall of the same target now refuses while a transaction is live instead of rolling it back, and an interrupted transaction of another target in the same parent directory no longer blocks or gets recovered by this one. A lock left by a crashed process is taken over once its process is gone. Created-directory cleanup removes only ancestors of the installer's own paths.
+- Audit workflow: each slicer answer is checked against per-sphere row counts that `dev/validate.mjs` recomputes from SKILL.md's trigger tables, so a slice with the right name but missing rows no longer counts as complete.
+- CI: the installer-change filter reads paths with `core.quotePath=false` and treats any path git still quotes as a change, so a non-ASCII file name under the installed trees triggers the installer suites.
 
-**Net tooling state.** The fixture suite has 500 controls.
+**Net tooling state.** The fixture suite has 500 controls. The installer recovery harness adds a `--concurrency` mode for the Node installers and a damaged-manifest case to `--foreign-preserve`; these sit outside the numbered fixture total.
 
 ## [0.9.0] — 2026-11-15
 

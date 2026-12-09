@@ -61,6 +61,34 @@ const MODULES = deepFreezeRecords([
   { file: 'semantics-and-conformance.md', categories: ['F1','F2','F3','F4'] },
 ]);
 
+// Canonical slice sizes: per sphere file, [phrase-trigger rows, code-pattern rows] of SKILL.md
+// whose Activates cell names one of its categories. dev/validate.mjs recomputes them from
+// SKILL.md; the slicer's answer is checked against these counts, never against itself.
+const SLICE_ROW_COUNTS = Object.freeze({
+  'async-locks-cancel.md': [7, 7],
+  'async-tasks-blocking.md': [9, 11],
+  'async-machinery.md': [8, 5],
+  'concurrency-locks-state.md': [9, 6],
+  'concurrency-races.md': [5, 5],
+  'concurrency-channels.md': [8, 4],
+  'data-contracts.md': [10, 9],
+  'data-numeric-time.md': [5, 9],
+  'data-text-iter-cost.md': [8, 10],
+  'security-crypto.md': [9, 12],
+  'security-boundary.md': [14, 17],
+  'unsafe-core.md': [8, 14],
+  'unsafe-sync-memory.md': [12, 13],
+  'unsafe-ffi-abi.md': [4, 8],
+  'drop-and-raii.md': [5, 8],
+  'deps-supply-chain.md': [7, 5],
+  'deps-cargo-macros.md': [4, 1],
+  'deps-ergonomics.md': [10, 4],
+  'lifetimes-and-api.md': [7, 5],
+  'testing-oracles.md': [8, 6],
+  'testing-harness.md': [9, 4],
+  'semantics-and-conformance.md': [6, 6],
+});
+
 // One audit agent per sphere file — a few categories, sized so one agent can read all of its rule
 // text and hold the whole hit list in view. The label is the sphere's short name.
 const AUDIT_UNITS = deepFreezeRecords([
@@ -352,11 +380,21 @@ const missingScopeFields = !scoperResult
       ...(!scoperResult.artifactFiles ? [] : artifactGroups.filter((field) => !Array.isArray(scoperResult.artifactFiles[field])).map((field) => `artifactFiles.${field}`)),
     ]
 const missingSlices = []
+// Body rows only: a header or delimiter row the slicer copied along is not a trigger row.
+const sliceRowCount = (text) => String(text || '').split('\n')
+  .filter((line) => /^\s*\|/.test(line) && !/^\s*\|[\s:|-]*$/.test(line) && !/User request contains\.\.\.|Code pattern in user input/.test(line)).length
 if (!slicerResult) {
   missingSlices.push('slicer result')
 } else {
   for (const module of MODULES) {
-    if (!(slicerResult.modules || []).some((slice) => slice.module === module.file)) missingSlices.push(module.file)
+    const slice = (slicerResult.modules || []).find((entry) => entry.module === module.file)
+    if (!slice) { missingSlices.push(module.file); continue }
+    const [phraseExpected, codeExpected] = SLICE_ROW_COUNTS[module.file] || [0, 0]
+    const phraseGot = sliceRowCount(slice.phraseRows)
+    const codeGot = sliceRowCount(slice.codePatternRows)
+    if (phraseGot < phraseExpected || codeGot < codeExpected) {
+      missingSlices.push(`${module.file}: ${phraseGot}/${phraseExpected} phrase rows, ${codeGot}/${codeExpected} code-pattern rows`)
+    }
   }
 }
 const expectedArtifacts = scoperResult && scoperResult.artifactFiles
@@ -430,8 +468,8 @@ const noSourceEvidence = []
 for (const unit of AUDIT_UNITS) {
   const result = resultsByLabel.get(unit.label)
   if (!result) continue
-  const slice = sliceFor(unit.module)
-  const hadCandidates = slice && ((slice.codePatternRows || '').trim().length > 0 || (slice.phraseRows || '').trim().length > 0)
+  // Canonical counts, not the slicer's answer: an empty slice must not excuse an empty review.
+  const hadCandidates = (SLICE_ROW_COUNTS[unit.module] || [0, 0]).some((count) => count > 0)
   const hadFiles = totalSourceFiles > 0
   const reviewed = result.sourceFilesReviewed || []
   const inScopeCount = reviewed.filter((file) => scopedFileSet.has(file)).length

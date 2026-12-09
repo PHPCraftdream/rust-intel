@@ -121,21 +121,23 @@ function main() {
 
   if (uninstall) {
     console.log(`Uninstalling rust-intel from ${target} ...`);
-    // The manifest lists containers created by a committed install; read it before the
-    // transaction removes the skill directory.
+    // The manifest lists containers created by a committed install.  It is read under the target
+    // lock before the transaction removes the skill directory, and its entries are removed under
+    // the same lock, limited to ancestors of the owned paths.
     let manifestDirs = [];
-    try {
-      manifestDirs = fs.readFileSync(path.join(skillDst, CREATED_DIRS_MANIFEST), 'utf8').split(/\r?\n/).filter(Boolean);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
     atomicInstall({
       transactionParent: path.dirname(target),
       replacements: [],
       removals: ownedPaths,
-      prepare: () => {},
+      prepare: () => {
+        try {
+          manifestDirs = fs.readFileSync(path.join(skillDst, CREATED_DIRS_MANIFEST), 'utf8').split(/\r?\n/).filter(Boolean);
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+      },
+      afterCommit: () => removeCreatedDirectories(manifestDirs.map((entry) => path.resolve(target, entry)), ownedPaths),
     });
-    removeCreatedDirectories(manifestDirs.map((entry) => path.resolve(target, entry)));
     console.log('Done.');
     return;
   }
