@@ -54,7 +54,18 @@ The class here is **APIs that compile but are wrong**; rustc catches APIs that d
 - Supply-chain attacks across software ecosystems rose materially in 2025 (published year-over-year estimates cluster around +70–75% ecosystem-wide; no crates.io-specific figure is published).
 
 Concrete defenses:
-- I verify **every** new dependency against the registry before adding it to `Cargo.toml`, also one the user named: a typo in a request is as dangerous as a hallucination. A crate the project already depends on needs no new name check. A name from memory or from an unrelated manifest is not verification. When a failed check stops the work is defined once, in `SKILL.md` → Blocking protocol; otherwise I report the crate as unverified.
+- I verify **every** new dependency **at its actual source** before adding it to `Cargo.toml`, also one the user named: a typo in a request is as dangerous as a hallucination. A dependency the project already has, from the same source, needs no new name check. A name from memory or from an unrelated manifest is not verification. When a failed check stops the work is defined once, in `SKILL.md` → Blocking protocol; otherwise I report the dependency as unverified.
+
+  | Source | Verify |
+  |---|---|
+  | crates.io | the real package name, the version, who publishes it |
+  | another registry | that registry, **not** crates.io: a public crate of the same name is unrelated, and the query leaks an internal name |
+  | `path` | the local `Cargo.toml`: package name and contents (it may be published nowhere) |
+  | `git` | the repository, a full-commit `rev`, the package at that commit |
+  | `workspace = true` | the declaration in `[workspace.dependencies]` |
+  | `package = "…"` | the real package name, not the local alias |
+
+  With `path`/`git` **and** `version`, the local or git copy is used here and the registry version after publishing: verify both.
 - For any new dependency I suggest, I flag it as a *suggestion to verify*, not a fait accompli: "I'd add `deadpool-postgres` for connection pooling — please verify on crates.io before adding."
 - When verifying a name: crates.io treats `-` and `_` as the same name. I never conclude "this variation does not exist" from memory: `tokio-utils`, long cited as a hallucination, has existed since March 2023. *Deleting* a separator gives a different name and the classic typosquat: `rustdecimal` for `rust_decimal` (CrateDepression, 2022).
 - A script that does this should read versions, `yanked` and publish times from the sparse index (`https://index.crates.io/…`): from 2027-02-01 `GET /api/v1/crates/{name}` omits `versions` by default and `/versions` is paginated by 10, so a client that ignores `meta.next_page` silently misses versions.

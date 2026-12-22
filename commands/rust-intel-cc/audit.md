@@ -109,7 +109,7 @@ Surface **only** the 🔴-tier occurrences — see the `rust-intel` skill's *Enf
 
 - `unsafe` / `transmute` / `mem::uninitialized`/`zeroed` (§B5): none
 - Crypto calls — library / primitive / params (§B12): none
-- New `Cargo.toml` dependencies — name + version + justification (§A1): none
+- New `Cargo.toml` dependencies — name + source + version + justification (§A1): none
 - Manual `unsafe impl Send`/`Sync` (§B18): none
 - `unbounded_channel` / unbounded `FuturesUnordered` (§B14): 1 (src/events.rs:14 — unjustified)
 - atomic `Relaxed`-publish to another thread (§B13): none
