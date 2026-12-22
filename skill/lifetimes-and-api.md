@@ -120,7 +120,7 @@ Returning a borrow is not a smell in itself. It costs *flexibility*: the result 
 - Not for a **named-field** struct with **at least one private field**: downstream already cannot construct or exhaustively match it, so adding private fields is compatible (Cargo's SemVer guide). The attribute matters when **all fields are public**.
   - **Tuple structs differ**: in `pub struct Foo(pub i32, i32)` a field inserted before or between **public** indices shifts `foo.0`. Every public index must keep its position and type; insert only after the last public one.
   - That covers positional access only. A new field can also remove `Send`/`Sync` (`Rc<()>`, `Cell<T>`, a raw pointer), change derived `PartialEq`/`Hash`/`Ord`, or break a documented layout. Check those separately.
-- It is **not** retroactive: adding `#[non_exhaustive]` to an *already-published, genuinely exhaustive* type (all fields public, or an open enum) is itself breaking. On a named-field struct that already has a private field it is no new break, though still a deliberate decision. Decide at first publication, and flag the decision inline.
+- It is **not** retroactive: adding `#[non_exhaustive]` to an *already-published, genuinely exhaustive* type (a struct with all fields public, or an enum without the attribute) is itself breaking. On a named-field struct that already has a private field it is no new break, though still a deliberate decision. Decide at first publication, and flag the decision inline.
 
 This is the §C1/§A3 semver discipline applied to a type's *data shape* rather than its impls or visibility: every detail of a `pub` type's shape is a commitment unless you opt out of it up front.
 
