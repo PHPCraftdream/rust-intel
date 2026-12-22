@@ -11,7 +11,7 @@
 **The trap**: a `match` written today is exhaustive. After someone adds a new enum variant, it may silently become non-exhaustive only in `if let` form, or use a wildcard `_ => ...` that swallows the new case.
 
 **REQUIRED**:
-- For a `match` on an enum I do not own, look at its declaration first. **`#[non_exhaustive]` enum**: the compiler demands a wildcard arm — make it a logged/typed error, not a silent ignore. **Ordinary exhaustive enum**: list every variant and write **no** `_` arm — a new variant is then a compile error at exactly the places that need a decision, and a defensive `_` would throw that check away. **`#[non_exhaustive]` on a single variant** constrains only that variant's fields (match it with `..`), not the set of variants.
+- For a `match` on an enum I do not own, look at its declaration first. **`#[non_exhaustive]` enum**: the compiler demands a wildcard arm — make it a logged/typed error, not a silent ignore. **Ordinary exhaustive enum**: list every variant and write **no** `_` arm — a new variant is then a compile error at exactly the places that need a decision, and a defensive `_` would throw that check away. The exception is the one for your own enums below: a `_` arm that is meant to absorb future variants, with a comment saying so. **`#[non_exhaustive]` on a single variant** constrains only that variant's fields (match it with `..`), not the set of variants.
 - For every `match` on an enum I own: avoid wildcard arms unless I want adding-a-variant to compile silently. Use explicit arms.
 - For every `if let Some(x) = ...` on a `Result` or option-chain that could grow new "interesting" failure modes, prefer `match` with explicit arms.
 
