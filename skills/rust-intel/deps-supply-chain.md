@@ -1,7 +1,7 @@
 # Rust Intel — Dependencies: stale APIs, slopsquatting, supply chain
 
 > Sphere §A1 of the **rust-intel** skill, group **Dependencies**. Operating mode, blocking protocol, enforcement tiers (🔴/🟡/🟢), triggers, version pins and the category→module map live in `SKILL.md`. Siblings: `deps-cargo-macros.md`, `deps-ergonomics.md`.
-> **Tiers in this file:** §A1 🔴 (unverified/unnamed dependency; stale-API remainder is 🟡). Derived from SKILL.md → Enforcement tiers (canonical).
+> **Tiers in this file:** §A1 🔴 (a new dependency: list every one, a finding if unverified; stale-API remainder is 🟡). Derived from SKILL.md → Enforcement tiers (canonical).
 > **Audit semantics:** 🔴 = report every occurrence; 🟡 = write-time discipline — report only load-bearing/non-obvious cases; 🟢 = clippy's, don't hand-report. Audit the *artifact* (a BANNED pattern present, a REQUIRED code artifact absent); process-REQUIREMENTs ("propose first", "ask the user") are not auditable findings.
 
 ---
@@ -54,9 +54,9 @@ The class here is **APIs that compile but are wrong**; rustc catches APIs that d
 - Supply-chain attacks across software ecosystems rose materially in 2025 (published year-over-year estimates cluster around +70–75% ecosystem-wide; no crates.io-specific figure is published).
 
 Concrete defenses:
-- I do not add a crate to `Cargo.toml` unless the user named it, the project already depends on it, OR I verified it against the registry. A name from memory or from an unrelated manifest is not verification.
+- I verify **every** new dependency against the registry before adding it to `Cargo.toml`, also one the user named: a typo in a request is as dangerous as a hallucination. A crate the project already depends on needs no new name check. A name from memory or from an unrelated manifest is not verification. When a failed check stops the work is defined once, in `SKILL.md` → Blocking protocol; otherwise I report the crate as unverified.
 - For any new dependency I suggest, I flag it as a *suggestion to verify*, not a fait accompli: "I'd add `deadpool-postgres` for connection pooling — please verify on crates.io before adding."
-- I verify every crate name against the registry before adding it. crates.io treats `-` and `_` as the same name. I never conclude "this variation does not exist" from memory: `tokio-utils`, long cited as a hallucination, has existed since March 2023. *Deleting* a separator gives a different name and the classic typosquat: `rustdecimal` for `rust_decimal` (CrateDepression, 2022).
+- When verifying a name: crates.io treats `-` and `_` as the same name. I never conclude "this variation does not exist" from memory: `tokio-utils`, long cited as a hallucination, has existed since March 2023. *Deleting* a separator gives a different name and the classic typosquat: `rustdecimal` for `rust_decimal` (CrateDepression, 2022).
 - A script that does this should read versions, `yanked` and publish times from the sparse index (`https://index.crates.io/…`): from 2027-02-01 `GET /api/v1/crates/{name}` omits `versions` by default and `/versions` is paginated by 10, so a client that ignores `meta.next_page` silently misses versions.
 - Surface every newly-added `Cargo.toml` dependency in the post-flight summary so the user can audit it.
 - **When you publish**: use crates.io Trusted Publishing from CI and enable the crate's "Trusted Publishing Only" mode, which disables API-token publishing — a leaked token is then not enough to release a version (the maintainer-compromise class above).

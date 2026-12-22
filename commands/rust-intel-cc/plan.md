@@ -62,7 +62,7 @@ Catches mistakes at the design stage, while rolling them back is still cheap. Th
 - Surface in the summary — file:line + justification each — every 🔴-tier item from the skill's Enforcement tiers (e.g. `unsafe`, `unbounded_channel`, a new dependency (§A1 defense)). Red-only: `unwrap` and routine `Arc<Mutex<_>>` are noted inline at write time, not enumerated in the summary.
 ```
 
-6. **If one of the skill's three hard-block cases is unresolved** (crypto threat model, `unsafe` caller invariants, an unverified dependency) **— stop, don't proceed with the plan.** Emit a blocking message in the spec's canonical form listing what's needed from the user. Every other open question stays in the plan with its assumption.
+6. **If one of the skill's three hard-block cases is unresolved** (crypto threat model, `unsafe` caller invariants, a dependency neither named by the user nor verified) **— stop, don't proceed with the plan.** Emit a blocking message in the spec's canonical form listing what's needed from the user. Every other open question stays in the plan with its assumption.
 
 ## Behavioral principles
 
