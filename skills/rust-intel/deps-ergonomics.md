@@ -102,8 +102,16 @@
 
 | Task | Hand-rolled shape | Input where it is silently wrong | Option (downloads) |
 |---|---|---|---|
-| Persistent key-value/document storage | `fs::write(path, json)` on every update, or an in-memory map flushed periodically | the silent failure is the **lost update**: concurrent writers race on read-modify-write with no error (→ §C2 TOCTOU). A kill mid-write leaves a truncated file, which at least fails to parse. If a single file stays the informed choice: replace atomically (temp file in the same directory, `sync_all`, `tempfile::NamedTempFile::persist`) and serialize writers with `File::lock` / `try_lock` / `lock_shared` (Rust 1.89) around the read-modify-write | `rusqlite` (94M, SQL) / `redb` (9.4M), `fjall` (1.4M) (pure KV). Not `sled` (14M): its README says "if reliability is your primary constraint, use SQLite. sled is beta", and its stable line is 0.34.7 from 2021 |
+| Persistent key-value/document storage | `fs::write(path, json)` on every update, or an in-memory map flushed periodically | the silent failure is the **lost update**: concurrent writers race on read-modify-write with no error (→ §C2 TOCTOU). A kill mid-write leaves a truncated file, which at least fails to parse. If a single file stays the informed choice, follow the protocol below the table | `rusqlite` (94M, SQL) / `redb` (9.4M), `fjall` (1.4M) (pure KV). Not `sled` (14M): its README says "if reliability is your primary constraint, use SQLite. sled is beta", and its stable line is 0.34.7 from 2021 |
 | In-process coordination state (cache, dedup set, rate limiter, pub/sub) with no external store | a `static`/`OnceLock` structure as the only source of truth | with more than one instance the replicas silently diverge: duplicate work, missed events, wrong rate limits | externalize it (`redis` (94M) is one option) when several instances are a stated requirement, not otherwise |
+
+**If a single file stays**, every writer follows the whole protocol:
+1. Take an **exclusive** lock on a separate, permanent lock file (`state.json.lock`) that is never replaced or deleted: `File::lock`, or `try_lock` with `WouldBlock` handled as "not acquired" (Rust 1.89). `lock_shared`/`try_lock_shared` do **not** serialize writers: two processes hold them at once and one update is lost.
+2. Only then open and read `state.json`, and modify the value.
+3. Write a temp file in the same directory, `sync_all` it, and replace the target with `tempfile::NamedTempFile::persist`. `persist` syncs neither the contents nor the directory; if the update must survive a power loss, also sync the directory where the platform supports it.
+4. Release the lock.
+
+BANNED: locking the data file that the protocol replaces. On Unix the lock belongs to the opened file, not to the path: after the rename a waiting writer gets the lock on the *old* file while another locks the new one, and both write. The lock may be advisory, so it binds only those who take it. A reader that needs one consistent snapshot needs no lock, because the replacement is atomic.
 
 **REQUIRED**: same posture as §C12 — propose the named option (subject to §A1 verification and user approval) when one of these shapes is recognized; a user's informed zero-dependency or single-instance decision is not a defect, an undocumented one is.
 
