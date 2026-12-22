@@ -57,7 +57,7 @@ Patch = wording refinements, fixes, new sources, and new bullets/gaps/enrichment
 - §C7/§C10: `build.rs` describes the host, not the target; where `default-features = false` takes effect in a workspace; the rustls dual-provider panic.
 - §C12, §E3, §F1: catalog rows for `governor`, `glob`, `bytes`, `ipnet` and others; serializer version and features change persisted bytes; calendar scheduling and ignore-aware repository walks.
 - New code-pattern trigger rows for the added rules.
-- Rust 1.101 (scheduled for 2026-12-24, read from its release notes): the `let_underscore_drop_guard` lint, `try_cast_aligned` (§B5), `"C"`/`"C-unwind"` ABI compatibility (§B25), `SyncView` (§B18), `build.profile`/`install.profile` (§B26), `OUT_DIR` no longer leaking into `cargo run` (§C7).
+- Rust 1.101 (release scheduled for 2026-12-24; checked against the release candidate): nine new Clippy lints surveyed; the `let_underscore_drop_guard` lint, `try_cast_aligned` (§B5), `"C"`/`"C-unwind"` ABI compatibility (§B25), `SyncView` (§B18), `build.profile`/`install.profile` (§B26), `OUT_DIR` no longer leaking into `cargo run` (§C7).
 
 ### Recommendations that went stale
 
