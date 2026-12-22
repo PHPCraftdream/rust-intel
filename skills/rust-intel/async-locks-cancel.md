@@ -18,7 +18,7 @@
   - *DashMap* locks per **shard**. Shared: `dashmap::mapref::one::{Ref, MappedRef}`, `dashmap::mapref::multiple::RefMulti` (an item of `map.iter()`). Exclusive: `RefMut`, `MappedRefMut`, `RefMutMulti`, and `dashmap::mapref::entry::{Entry, OccupiedEntry, VacantEntry}` — `entry()`/`try_entry()` own the lock *before* any `.or_insert*()`.
   - *scc* locks per **bucket**: `scc::hash_map::{Entry, OccupiedEntry, VacantEntry, ReplaceResult}`. `entry_sync`/`entry_async` return `Entry`; `get_sync`/`get_async` return `Option<OccupiedEntry>`, as do `begin_*` and `any_*`; `replace_*` return `ReplaceResult`. Verify against your version.
   - *Why*: the guard is a synchronous lock without a `lock()` token. A parked task keeps it, and every task that makes a *conflicting* access to any key on that shard or bucket blocks its worker; once all workers are blocked, nothing can resume the holder. An exclusive guard conflicts with every access. A shared one (`Ref`, `MappedRef`, `RefMulti`) coexists with other readers and conflicts only with exclusive access (`insert`, `remove`, `get_mut`, `entry`), so a read-only test never shows it. scc's `*_async` methods only avoid blocking the thread: holding their guard across a **second** `.await` that touches the same bucket still deadlocks.
-  - *Detection*: `clippy::await_holding_lock` does **not** see these guards. List them under `await-holding-invalid-types` in `clippy.toml` for `clippy::await_holding_invalid_type` (`suspicious` group), together with `tracing::span::Entered` and `EnteredSpan`.
+  - *Detection*: `clippy::await_holding_lock` does **not** see these guards. List them under `await-holding-invalid-types` in `clippy.toml` for `clippy::await_holding_invalid_type` (`suspicious` group), together with `tracing::span::Entered` and `EnteredSpan`. It matches only the outer type: a guard inside `Option<…>` or a struct is not reported, so check those by hand.
   - *Fix*: clone what you need (or store `Arc<OnceCell<T>>`, below) and drop the guard before the `.await`. §B13's `entry().or_insert_with()` advice is for *synchronous* code only.
 
 **REQUIRED**:
@@ -99,7 +99,10 @@
 // state does not fix that.)
 /// cancel-safe: yes (read is cancel-safe; halves + buffer are caller-owned —
 /// this future only borrows; write+ack is detached via spawn at the commit
-/// point)
+/// point). If cancelled after the spawn, the task finishes unobserved: its
+/// error is lost and the next frame's task can overtake it. When order or the
+/// error matters, the caller keeps the `JoinHandle` and joins it before the
+/// next frame.
 async fn handle(
     reader: &mut OwnedReadHalf,          // borrowed — survives cancellation
     writer: &Arc<Mutex<OwnedWriteHalf>>, // shared handle — survives cancellation
@@ -171,6 +174,7 @@ async fn read_message(reader: &mut OwnedReadHalf, buf: &mut Vec<u8>) -> io::Resu
 **REQUIRED**:
 - On a write/sync error, **release leadership and return** (`flushing.store(false, Release); return;`) so the next attempt starts clean. Release the flag on *every* exit path; an RAII guard on the flag (§B4) survives the next `?` someone adds. The election side needs a matching `Acquire` (`compare_exchange(.., Acquire, ..)`): §B13's rule applies to the flag itself.
 - `return` helps only if something re-triggers election (an enqueue, a tick, a waiting producer). If the loop is the *sole* driver, a bare `return` turns a visible spin into a silent stall, which is *worse*. On a *persistent* error, escalate: log, alert, or propagate to the owner.
+- **A failed `fsync`/`sync_all`/`sync_data` is not retryable on the same data.** Linux reports the error once and marks the pages clean, so the next call can return `Ok` for bytes that never reached the disk. Fail every waiter whose bytes were not yet synced, then rewrite the data from its source (a new file or segment) or stop as fatal, as PostgreSQL does.
 - If retry *is* the recovery, bound it: cap the attempts or back off exponentially (`tokio::time::sleep`) **with jitter**. Without jitter (`BASE * 2^attempt`) all clients retry in lockstep and knock the recovering dependency over again. Use full or decorrelated jitter, and with many instances a *retry budget* (a cap on the share of traffic that may be retries). This applies to any reconnect or retry loop.
 
 ## §B23. `select!` arm side effects under cancellation
@@ -190,25 +194,25 @@ This category applies §B3 to `select!`. Selection drops the losing futures it o
   let permit = loop {
       tokio::select! {
           p = reserve.as_mut() => break p?,        // same future re-polled every iteration
-          _ = shutdown.notified() => return Err(...),
+          _ = shutdown.cancelled() => return Err(...),   // a CancellationToken (§B15e)
       }
   };
   permit.send(x);                  // synchronous, infallible at this point
   ```
   Fair locks behave the same way: tokio's `Semaphore` docs say "cancelling a call to `acquire` makes you lose your place in the queue" (likewise `lock()` and `Notify::notified`), so recreating the future on every iteration can starve it. State which property the design needs — value or position — and hold the future across iterations when position matters, **but only if no other arm awaits anything that needs the same resource**: otherwise it is a futurelock (next bullet). The `reserve` loop above is safe because its other arm returns without awaiting.
-- **Futurelock — a started future that the task stops polling while it holds, or is queued for, a resource the same task then awaits.** Shapes: (a) `select! { r = &mut fut => …, _ = tick.tick() => { other.await } }` — a `&mut` branch is **not** dropped when another arm wins; (b) `timeout(d, &mut fut).await` followed by further awaits; (c) a `FuturesUnordered` / `buffered` drain loop whose body awaits (§B14); (d) `poll!` / `now_or_never` on a future that is kept.
-  - *Why it hangs*: tokio's `Mutex`, `Semaphore` and bounded `mpsc` serve waiters in order, so the freed lock, permit or slot goes to the parked future, which nobody polls. Everyone behind it waits forever, at 0% CPU, with no panic or log. A larger channel only postpones it, and a timeout does not help ("Using `send_timeout()` is not a mitigation", Oxide RFD 609). Tests pass because the parked future must first reach the head of the queue.
+- **Futurelock — a started future that the task stops polling while it holds, or is queued for, a resource the same task then awaits.** Shapes: (a) `select! { r = &mut fut => …, _ = tick.tick() => { other.await } }` — a `&mut` branch is **not** dropped when another arm wins, and the handler, **or code after the `select!` while `fut` is still alive**, awaits; (b) `timeout(d, &mut fut).await` followed by further awaits; (c) a `FuturesUnordered` / `buffered` drain loop whose body awaits (§B14); (d) `poll!` / `now_or_never` on a future that is kept.
+  - *Why it hangs*: tokio's `Mutex`, `Semaphore` and bounded `mpsc` serve waiters in order, so the freed lock, permit or slot goes to the parked future, which nobody polls. Everyone behind it waits forever, at 0% CPU, with no panic or log. A larger channel only postpones it, and a timeout inside the parked future does not help, because it must be polled to expire ("Using `send_timeout()` is not a mitigation", Oxide RFD 609). Tests pass because the parked future must first reach the head of the queue.
   - **Since tokio 1.54.0 shape (c) hangs with no other task involved**: `Mutex::lock()` takes the permit before it checks the task's cooperative budget, so with the budget spent it returns `Pending` while owning an uncontended lock. A few hundred members that lock a mutex the loop body also locks are enough. tokio calls this intended (tokio#8772): upgrading does not fix it, and moving past 1.53 can expose a loop that used to pass. `Semaphore`, `RwLock` and bounded `mpsc` share that code.
-  - REQUIRED: a task never stops polling a future it has started, unless it drops it. Next to a `&mut fut` branch keep every handler synchronous, or spawn the work and select on its `JoinHandle` ("This construction cannot result in futurelock"). If a drain loop must await, use a `JoinSet` instead of `FuturesUnordered`, or push the follow-up work into the set; inside such loops prefer `try_send`, handling its error, to `send().await`, and `std::sync::Mutex` for data never held across an `.await`. `join!` / `join_all` are not affected. Real case: oxidecomputer/omicron#9259.
+  - REQUIRED: a task never stops polling a future it has started, unless it drops it. Next to a `&mut fut` branch keep every handler synchronous **and await nothing after the `select!` until `fut` has finished or been dropped**, or spawn the work and select on its `JoinHandle` ("This construction cannot result in futurelock"). If a drain loop must await, use a `JoinSet` instead of `FuturesUnordered`, or push the follow-up work into the set; inside such loops prefer `try_send`, handling its error, to `send().await`, and `std::sync::Mutex` for data never held across an `.await`. `join!` / `join_all` are not affected. Real case: oxidecomputer/omicron#9259.
 - Side-effecting `async` helpers called from `select!` arms without a documented cancel-safety annotation per §B3.
 
 **REQUIRED**:
 - For every future that selection or its scope can drop while pending, prove cancellation safety at each suspension point under §B3's drop-and-recreate test: idempotent, rolled back, observable as committed, or resumable without duplication. Freedom from races is not enough. If a borrowed future survives selection, verify that its owner keeps driving it.
-- Move side effects **after** the `select!` returns, on the winning branch only:
+- Move side effects **after** the `select!` returns, on the winning branch only (with a surviving `&mut fut` branch, drop or finish `fut` first — futurelock, above):
   ```rust
   let outcome = tokio::select! {
       r = pure_read(&mut stream) => SelectOutcome::Read(r?),
-      _ = shutdown.notified() => SelectOutcome::Shutdown,
+      _ = shutdown.cancelled() => SelectOutcome::Shutdown,
   };
   match outcome {
       SelectOutcome::Read(msg) => { db.write(msg).await?; ack.send().await?; }  // not cancellable by this select! (an outer timeout/abort can still cancel between the two awaits — §B3)
@@ -216,4 +220,4 @@ This category applies §B3 to `select!`. Selection drops the losing futures it o
   }
   ```
 - If an operation must continue after selection moves on, drive its future through an owner that lives long enough, or spawn it and keep the `JoinHandle` (§B21). A future merely pinned outside `select!` does not run in the background (§B8).
-- When one arm of a looping `select!` is a run-once future (a handshake, a first read), disable it afterwards with a `done` flag (`r = &mut op, if !done`) and add `else => break`: re-polling a completed future panics, and so does a `select!` with every arm disabled and no `else` (§B15e).
+- When one arm of a looping `select!` is a run-once future (a handshake, a first read), disable it afterwards with a `done` flag (`r = &mut op, if !done`) and add `else => break`: re-polling a completed `async fn` future panics (a completed `tokio::time::Sleep` does not: it can be ready again on every iteration, a silent spin), and so does a `select!` with every arm disabled and no `else` (§B15e).

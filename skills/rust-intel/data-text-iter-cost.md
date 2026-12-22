@@ -20,9 +20,9 @@
   2. **strict + panic** — `path.to_str().unwrap()`, `String::from_utf8(b).expect(..)`, `OsString::into_string().unwrap()`, and `std::env::args()` / `env::vars()` themselves — a denial of service from a legal file name (CVE-2026-35348, uutils `sort --files0-from`).
   3. **strict + skip** — `.filter_map(|e| e.to_str())`, `into_string().ok()` — a listing, backup or scan omits exactly the items an attacker named that way.
 
-  REQUIRED: keep `&[u8]` / `OsStr` / `OsString` / `Path` end to end; read through `env::args_os()` / `env::vars_os()` / `env::var_os`; write with `write_all` (on Unix `OsStrExt::as_bytes`), not `format!`. Convert to `str` only where text is needed, and there either reject with an error that names the item or mark the copy as lossy. Test every path that lists, copies or prints names with `OsStr::from_bytes(b"\xff")`.
-- Splitting lines with `s.split('\n')` and comparing whole lines: on CRLF input every "line" ends in `'\r'`, so `line == "quit"` never matches. Use `str::lines()`, which strips a trailing `\r`.
-- Truncating a `String` at a byte length: `s.truncate(50)` panics if byte 50 lands inside a multi-byte UTF-8 character (it is a byte index, not a char count). Cut on a boundary instead: `&s[..s.floor_char_boundary(50)]` (stable since Rust 1.91) or `s.get(..50)` handled as `Option`.
+  REQUIRED: keep `&[u8]` / `OsStr` / `OsString` / `Path` end to end; read through `env::args_os()` / `env::vars_os()` / `env::var_os`; write with `write_all` (on Unix `OsStrExt::as_bytes`), not `format!`. Convert to `str` only where text is needed, and there either reject with an error that names the item or mark the copy as lossy. Test every path that lists, copies or prints names with `OsStr::from_bytes(b"\xff")` (Unix only: gate the test with `cfg(unix)`).
+- Splitting lines with `s.split('\n')` and comparing whole lines: on CRLF input every "line" ends in `'\r'`, so `line == "quit"` never matches. Use `str::lines()`, which strips `\r\n` (a `\r` at the very end without `\n` stays).
+- Truncating a `String` at a byte length: `s.truncate(50)` panics if byte 50 lands inside a multi-byte UTF-8 character (it is a byte index, not a char count). Cut on a boundary instead: `&s[..s.floor_char_boundary(50)]` (stable since Rust 1.91). `s.get(..50)` is also `None` when `s` is shorter, so `unwrap_or(s)` on it can return the untruncated string.
 - `c.is_numeric()` as "is a decimal digit": it accepts any Unicode number (`٣`, `½`), and `c.to_digit(10).unwrap()` then panics on them. Use `is_ascii_digit()`, or handle the `Option`.
 
 **REQUIRED**:
@@ -50,7 +50,7 @@
 - When collecting key/value pairs that must be unique, verify uniqueness rather than letting `collect` coalesce silently.
 
 **BANNED**:
-- `Vec::dedup` where adjacency of duplicates is not a proven invariant — flag a `.dedup()` with no `sort`/grouping visibly preceding it (it removes only *consecutive* duplicates, so on unsorted data it is not set-deduplication).
+- `Vec::dedup` where adjacency of duplicates is not a proven invariant — flag a `.dedup()` with no `sort`/grouping visibly preceding it, unless collapsing runs is the intent (it removes only *consecutive* duplicates, so on unsorted data it is not set-deduplication).
 - A chunk/window/step size flowing from config or the network into `chunks` / `windows` / `step_by` without a `> 0` guard.
 
 ---
@@ -70,7 +70,7 @@
 - `Vec::remove(0)` / `Vec::insert(0, _)` in a loop (each shifts the whole tail) and `Vec::contains` in a loop: O(n²). Small tests pass; production takes minutes. Use `VecDeque` for FIFO, `swap_remove` when order doesn't matter, a `HashSet` / `retain` for repeated `contains`.
 - `{:?}` on `&[u8]` / `Vec<u8>` for hashes, checksums, IDs or wire frames prints `[222, 173, 190, 239]`, not hex. Use `hex::encode` or a `LowerHex` newtype. (*Secret* bytes are not logged at all, §B12.)
 - Treating one `io::Read::read(&mut buf)` as filling `buf`, or one `Write::write(data)` as writing all of `data`: both may return `Ok(n)` with `n < len` without EOF. Local tests transfer everything in one call; production truncates or splices messages. Use `read_exact` / `write_all`, or loop. **`read_to_end` is not the remedy**: it reads until EOF without a limit, so a peer that never closes blocks it forever while the buffer grows (§B7). Use it only on bounded, trusted sources; otherwise use capped framing plus `read_exact`, or `Read::take(<explicit cap>)` with a deadline and over-limit handling.
-- Dropping a `std::io::BufWriter` flushes but **discards any `io::Result`**: on a full disk or a closed pipe the last bytes are lost silently. Call `.flush()?` before the drop when data must be durable. (`tokio::io::BufWriter` does not flush at all, `async-machinery.md` §B15b. A dropped `BufReader` only discards unread input.)
+- Dropping a `std::io::BufWriter` flushes but **discards any `io::Result`**: on a full disk or a closed pipe the last bytes are lost silently. Call `.flush()?` before the drop so that the error is seen; it only hands the bytes to the OS, so a file that must survive a crash also needs `get_ref().sync_all()?`. (`tokio::io::BufWriter` does not flush at all, `async-machinery.md` §B15b. A dropped `BufReader` only discards unread input.)
 
 ## §E2. Allocation that need not happen — *Cheap once, ruinous in a loop.*
 
@@ -147,14 +147,14 @@ A write-time lookup table for §E2/§E3/§E4: when the code contains the left pa
 |---|---|---|
 | Default `HashMap` (SipHash) on a hot path, keys you control | `rustc_hash::FxHashMap` for integer/tiny keys; `foldhash` for strings/medium keys (hashbrown's default since 0.15; `fast` and `quality` profiles); `ahash` (AES-NI) | **Trusted keys only** for `FxHashMap` and `fnv`, which have no seed (§B16). `ahash` and `foldhash` randomize their seed by default; the ban targets a **fixed** seed. Their claims differ: `ahash` documents its default as DoS-resistant, `foldhash` claims only *minimal* resistance and excludes an adaptive attacker on a long-running service (§B16). Skip `fnv` (slower than Fx nearly everywhere); `gxhash`/`wyhash` are niche, behind §A1 + a target-CPU check (`gxhash` hard-requires AES intrinsics). The ranking is **workload-dependent**: benchmark your own keys (§E6) |
 | `map.get(&key.to_string())` with a `&str` already in hand | `map.get(key)` — `Borrow<str>` makes the allocation pointless | Always for `String` keys; a custom key needs a lawful `Borrow` (§B16) |
-| `contains_key` + `insert` pair | The `entry()` API — one hash lookup instead of two, and check-then-act atomicity per §B13 | Always (synchronous only — §B2's shard-guard rule if an `.await` follows) |
+| `contains_key` + `insert` pair | The `entry()` API — one hash lookup instead of two, and check-then-act atomicity per §B13 | When the key is `Copy` or already owned; with a borrowed key and mostly hits, `get` first and allocate only on a miss. Synchronous only — §B2's shard-guard rule if an `.await` follows |
 
 **Concurrent maps — pick by access shape** (§E4's domain; §B2's guard-across-`.await` rule applies to *every* guard-returning API here):
 
 | Access shape | Consider | Gate — when it pays / when to leave it |
 |---|---|---|
 | Moderate mixed read/write from many threads | `dashmap::DashMap`/`DashSet` — N shards × `RwLock` over hashbrown | The de-facto standard; degrades under hot-key contention. A `Ref` held across `.await` deadlocks **on a conflicting access to the same shard** meanwhile, not on every access to another key (§B2) |
-| Read-heavy, high concurrency — especially async | `scc::HashMap`/`HashIndex` — per-bucket locking, honest `*_async` methods, no stop-the-world resize; `papaya`/`flurry` for fully lock-free reads | `papaya` (2024+) and `flurry` are newer — §A1 verify and measure against `dashmap` on *your* access shape before switching |
+| Read-heavy, high concurrency — especially async | `scc::HashMap`/`HashIndex` — per-bucket locking, honest `*_async` methods, no stop-the-world resize; `papaya`/`flurry` for fully lock-free reads | `papaya` (2024+) is newer — §A1 verify it and the maintenance state of `flurry`, and measure against `dashmap` on *your* access shape before switching |
 | Reads ≫ writes, snapshot staleness acceptable | `arc_swap::ArcSwap<HashMap>` — swap the whole snapshot; `evmap`/left-right — readers never block | The gate is the **consistency model**: writes become visible on publish, not immediately. State that in a comment |
 | Ordered iteration / range queries under concurrency | `crossbeam-skiplist` (`SkipMap`) / `scc::TreeIndex` | Ordered + concurrent without a global lock; single-threaded ordered → plain `BTreeMap` |
 | A single global `Mutex<HashMap<…>>` bottleneck | First ask §A2/§E4: does the data shard per key? is it read-mostly? | A concurrent map on the wrong ownership shape just moves the queue |
