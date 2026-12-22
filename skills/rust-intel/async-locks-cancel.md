@@ -67,7 +67,7 @@
 - A doc comment line: `/// cancel-safe: yes` or `/// cancel-safe: NO — <reason>`.
 - If not cancel-safe, justify by listing the await points where partial state would leak (DB write committed but ack not sent, file written but rename not done, etc.).
 - Prove two separate properties. **Drop-and-recreate** (the caller retries with a fresh future — `loop { select! { … } }`, retry on timeout): a dropped attempt plus the fresh one has the net effect of one run, because the effect is idempotent, transactional with a proven rollback, or observable as committed before the retry (Tokio's criterion; §B23). **Abandonment** (nobody retries): the partial state left at each `.await` is acceptable, or something recovers it. Idempotence says nothing about the second.
-- If a function performs `db.write` then `network.send_ack`, it is **not cancel-safe**. Do not call it from `tokio::select!` or with `tokio::time::timeout` without wrapping in `tokio::spawn` to detach from the cancellation tree.
+- If a function performs `db.write` then `network.send_ack`, it is **not cancel-safe**. Do not call it from `tokio::select!` or with `tokio::time::timeout` without wrapping in `tokio::spawn` to detach from the cancellation tree; keep the `JoinHandle` where the cancellation cannot drop it (below, §B21).
 
 **Pattern for the not-cancel-safe boundary**:
 ```rust
@@ -90,36 +90,51 @@
 //   let (mut reader, writer) = stream.into_split();  // BEFORE any cancellable scope
 //   let writer = Arc::new(Mutex::new(writer));       // tokio::sync::Mutex — §B2 allows holding its guard across .await
 //   let mut buf = Vec::new();
-//   // timeout(.., handle(&mut reader, &writer, db.clone(), &mut buf)) may be
-//   // cancelled repeatedly mid-frame; each cancellation drops borrows only,
-//   // and the next call resumes on the SAME connection.
+//   let mut pending = None;                          // write+ack task of the last frame
+//   // timeout(.., handle(&mut reader, &writer, db.clone(), &mut buf, &mut pending))
+//   // may be cancelled repeatedly; each cancellation drops borrows only, and
+//   // the next call resumes on the SAME connection.
+//   // At the end of the session: finish(&mut pending).await?
 //
 // (A read_message built on `read_exact` is still NOT cancel-safe — it
 // inherits read_exact's property, see the look-alike list below; caller-owned
 // state does not fix that.)
-/// cancel-safe: yes (read is cancel-safe; halves + buffer are caller-owned —
-/// this future only borrows; write+ack is detached via spawn at the commit
-/// point). If cancelled after the spawn, the task finishes unobserved: its
-/// error is lost and the next frame's task can overtake it. When order or the
-/// error matters, the caller keeps the `JoinHandle` and joins it before the
-/// next frame.
+/// cancel-safe: yes (read is cancel-safe; halves, buffer and the task handle
+/// are caller-owned — this future only borrows; write+ack runs in a spawned
+/// task). If cancelled after the spawn, the next call first joins that task:
+/// its error is reported and no later frame overtakes it.
 async fn handle(
     reader: &mut OwnedReadHalf,          // borrowed — survives cancellation
     writer: &Arc<Mutex<OwnedWriteHalf>>, // shared handle — survives cancellation
     db: Arc<Db>,
     buf: &mut Vec<u8>,
+    pending: &mut Option<JoinHandle<Result<()>>>, // survives cancellation
 ) -> Result<()> {
+    finish(pending).await?;                        // left by a cancelled call
     let data = read_message(reader, buf).await?;   // cancel-safe up to here
     // Critical section detached from caller cancellation; the write half is
     // SHARED into the task (Arc clone) at the commit point, never moved out
     // of the caller:
     let writer = Arc::clone(writer);
-    tokio::spawn(async move {
+    // No await between taking the frame out of `buf` and storing the handle.
+    *pending = Some(tokio::spawn(async move {
         db.insert(&data).await?;
         send_ack(&mut *writer.lock().await).await?;
         Ok::<_, Error>(())
-    }).await?
+    }));
+    finish(pending).await
 }
+
+/// cancel-safe: yes (awaits `&mut JoinHandle`, so a cancelled call leaves the
+/// handle in `pending`; it is cleared only after the task has completed).
+async fn finish(pending: &mut Option<JoinHandle<Result<()>>>) -> Result<()> {
+    let Some(task) = pending.as_mut() else { return Ok(()) };
+    let joined = task.await;
+    *pending = None;
+    joined?                                        // JoinError, then the task's own error
+}
+// Only if losing the result and the frame order is acceptable: spawn without
+// `pending` and mark it "detached on purpose" (§B21).
 
 // Cancel-safe because its only await is `read` (cancel-safe per tokio: if a
 // select! branch loses, no data was read) and the framing state lives in the
@@ -151,7 +166,9 @@ async fn read_message(reader: &mut OwnedReadHalf, buf: &mut Vec<u8>) -> io::Resu
 - `write` / `write_buf` → **cancel-safe** (single-shot, equivalent to `poll_write`; on cancellation nothing was written).
 - `write_all_buf` → **cancel-safe** (on cancellation the buffer is left partially advanced — resume from the remaining bytes; do *not* retry from scratch, a restart re-sends the already-written prefix).
 - `read_line`, `read_u16` and every wider `read_*` integer method → **NOT cancel-safe** (bytes already taken are lost); `read_until` may be resumed with the same `buf`.
-- `write_all` / `read_exact` / `read_to_end` / `read_to_string` → **NOT cancel-safe** (a restart re-sends the already-written prefix / loses the partially-read data).
+- `write_all` / `read_exact` → **NOT cancel-safe** (a restart re-sends the already-written prefix / loses the partially-read data).
+- `read_to_string` → **NOT cancel-safe**: it moves your `String` into the future, so cancellation loses the new data *and* what the string held before (tokio 1.54.0 source).
+- `read_to_end` → **no documented guarantee; treat as NOT cancel-safe**. In tokio 1.54.0 the bytes already read stay in your `Vec` and a new call with the same reader and buffer continues, but its returned count covers only that call.
 
 **Also cancel-UNSAFE**:
 - `tokio::io::copy` — cancel-safety is not documented in tokio's `AsyncRead`/`AsyncWrite` cancel-safety guide; treat as unsafe pending explicit confirmation against the tokio version resolved in `Cargo.lock`.
@@ -172,7 +189,7 @@ async fn read_message(reader: &mut OwnedReadHalf, buf: &mut Vec<u8>) -> io::Resu
 - Releasing the leadership/`flushing` flag on the success path only, so an early `return`/`?` on the error path strands it set forever — the "leadership stranded" window. (A flag is a resource; this is §B4 RAII discipline applied to it.)
 
 **REQUIRED**:
-- On a write/sync error, **release leadership and return** (`flushing.store(false, Release); return;`) so the next attempt starts clean. Release the flag on *every* exit path; an RAII guard on the flag (§B4) survives the next `?` someone adds. The election side needs a matching `Acquire` (`compare_exchange(.., Acquire, ..)`): §B13's rule applies to the flag itself.
+- On a write/sync error, **release leadership and return** (`flushing.store(false, Release); return;`) so the next attempt starts clean (after a failed `fsync` that means rewritten data or a new file, below). Release the flag on *every* exit path; an RAII guard on the flag (§B4) survives the next `?` someone adds. The election side needs a matching `Acquire` (`compare_exchange(.., Acquire, ..)`): §B13's rule applies to the flag itself.
 - `return` helps only if something re-triggers election (an enqueue, a tick, a waiting producer). If the loop is the *sole* driver, a bare `return` turns a visible spin into a silent stall, which is *worse*. On a *persistent* error, escalate: log, alert, or propagate to the owner.
 - **A failed `fsync`/`sync_all`/`sync_data` is not retryable on the same data.** Linux reports the error once and marks the pages clean, so the next call can return `Ok` for bytes that never reached the disk. Fail every waiter whose bytes were not yet synced, then rewrite the data from its source (a new file or segment) or stop as fatal, as PostgreSQL does.
 - If retry *is* the recovery, bound it: cap the attempts or back off exponentially (`tokio::time::sleep`) **with jitter**. Without jitter (`BASE * 2^attempt`) all clients retry in lockstep and knock the recovering dependency over again. Use full or decorrelated jitter, and with many instances a *retry budget* (a cap on the share of traffic that may be retries). This applies to any reconnect or retry loop.

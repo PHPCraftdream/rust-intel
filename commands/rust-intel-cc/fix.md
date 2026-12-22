@@ -72,7 +72,7 @@ Removes the developer's need to navigate rustc docs and StackOverflow. Takes a s
    | "Compiles and works on x86/dev, but garbage/race on ARM/AArch64; data published via an atomic is visible before the payload write" | §B13 (`Relaxed`-publish — use `Release`/`Acquire`, or `AcqRel`/`SeqCst` for RMW; model-check with `loom`) |
    | "The message/request/write didn't happen but no error either" | §B8 (forgotten `.await`) |
    | Encrypt/decrypt works, but security review finds a vulnerability | §B12 |
-   | A token minted for another service/tenant authenticates; JWT verifies but `aud`/`iss` unchecked; expired token accepted | §B12 (claims not validated — `set_audience`/`set_issuer`/`set_required_spec_claims`; never `validate_exp = false`) |
+   | A token minted for another service/tenant authenticates; JWT verifies but `aud`/`iss` unchecked; expired token accepted | §B12 (claims not validated — `set_audience`/`set_issuer`/`set_required_spec_claims`; never `validate_exp = false` or `validate_aud = false`) |
    | TLS/certificate errors "fixed" with `danger_accept_invalid_certs` / a no-op cert verifier; MITM in prod | §B12 (validation bypass, CWE-295 — pin the internal CA, never disable) |
    | Password hashes identical for identical passwords; cracking one cracks a cohort; hashing "too slow" for tests | §B12 (fixed/reused salt or below-OWASP-floor KDF params — per-user `SaltString::generate` + OWASP floor) |
    | Secret still visible in a core dump / swap after `#[derive(ZeroizeOnDrop)]`; leaks on a return or `push_str` | §B12 (zeroize defeated by move/realloc — `Box`/`SecretBox` at creation, pre-size buffers) |
