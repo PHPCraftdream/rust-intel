@@ -8,30 +8,70 @@ Patch = wording refinements, fixes, new sources, and new bullets/gaps/enrichment
 
 ## [Unreleased]
 
-- Refined §C12 tool selection for calendar scheduling and ignore-aware repository walks; added config reload after replace-by-rename saves.
-- `serde_json` ≥ 1.0.157 in Version pins, for three advisories published 2026-12-06: a `RawValue` key that re-parsed nested text with a fresh depth budget (stack overflow from untrusted JSON, RUSTSEC-2026-0650), a `RawValue` taken from a `Map` without validation (RUSTSEC-2026-0649), and undefined behavior on a non-ASCII key in a `bool`-keyed map (RUSTSEC-2026-0659). §B7 no longer says parsing from text is always depth-bounded, and asks a hand-written parser to apply its depth budget on the path that skips unknown fields too. §B20 says to fix the `bool`-key case by upgrading, not by parsing through `Value`, which collapses repeated keys.
-- Corrected the `cap-std`/`cap-primitives` affected range for GHSA-hp8f-xmx4-4qrg: versions below 3.4.6 and 4.0.0–4.0.2, not "≤ 4.0.2", which included the patched 3.4.6.
-- Node installers: one lock per target, held from recovery through the last cleanup step, and transaction directories named by target. A second install or uninstall of the same target now refuses while a transaction is live instead of rolling it back, and an interrupted transaction of another target in the same parent directory no longer blocks or gets recovered by this one. A lock left by a crashed process is taken over once its process is gone. Created-directory cleanup removes only ancestors of the installer's own paths.
-- Audit workflow: each slicer answer is checked against per-sphere row counts that `dev/validate.mjs` recomputes from SKILL.md's trigger tables, so a slice with the right name but missing rows no longer counts as complete.
-- **Rules that were wrong or misleading.** §B6: a foreign enum without `#[non_exhaustive]` gets an exhaustive `match` and no `_` arm. §B16: the `partial_cmp`/`cmp` property test applies only where `Ord` exists; `PartialOrd`-only types get their own. §B15a: `dyn`, `Send` and `'static` are diagnosed separately. §D4: `pipefail` does not return the runner's status, `PIPESTATUS[0]` does. §C2: on Windows a later path component such as `C:` also discards the base, so every component is checked and unchecked `components().collect()` is no longer the recipe. §B4a: the temporaries of an `if let` match guard live for the whole arm body. §B25: the runtime-symbol lints check signatures, not overriding, and Miri does not report every bad field reference (§B5). Version pins: `{:?}` output changed in Rust 1.98 and 1.99, not 1.100.
-- **Recommendations that went stale.** rustls ≥ 0.23.47 (≥ 0.23.48 for a post-quantum exchange that does not depend on features); `zip` ≥ 9.0.5 needs the opt-in header check as well; `astral-tokio-tar`, `chrono` and `chrono-tz` are unmaintained and no longer offered; `ring` is no longer a default choice; floors for hyper, `walkdir`, `url`, `pulldown-cmark`, `backon`, `ammonia` and cargo-nextest; `try_update` replaces the deprecated `fetch_update`.
-- **New rules.** §B12: hybrid post-quantum key exchange for new designs, stated as a precaution; no userspace RNG state shared across `fork` or a VM snapshot; never return the expected MAC in an error. §B23: from tokio 1.54 an uncontended lock can take part in a futurelock. §B15b/§B11: `tokio::fs` flush and cancellation. §B21: a dropped `JoinSet` aborts its tasks. §C9: no `Span::enter` guard across `.await`. §B16: the `Borrow` contract. §C7: `build.rs` describes the host, not the target. §C10: where `default-features = false` takes effect in a workspace. §B25: C++ exceptions, `extern static`, pointers a later C call frees, rounding mode, variadic definitions. §B5: no `transmute` between pointers and integers. §B4: `mem::DropGuard`, and `let _ = x` on an existing variable. §A1: Trusted Publishing, and the sparse index for version checks. Five new code-pattern trigger rows.
-- **Shorter text.** `SKILL.md` and the 22 sphere files went from about 120,000 to 75,000 words. Repeated wording, histories and local probe records were cut or moved to the source ledger; long paragraphs became lists; trigger rows now route to a rule instead of restating it. The rules were meant to stay the same, but some lost a condition; the entries below restore the ones found so far. Two fixture pins (the §B2 phrase row and the §F1 trigger row) follow the shorter wording.
-- **Corrections after two reviews of the shortened text.** §B25: `&mut self` on a cloneable handle does not protect a borrowed C pointer; return an owned copy. §B7: `serde_json` skips unknown fields iteratively, without a depth limit. §B21: `detach_all()` prevents the abort but does not wait for required work. §B16: the `Borrow` trigger also covers keys with derived `Eq`/`Hash`. §D4: the recipe saves the whole `PIPESTATUS` array, so a failed `tee` is visible. §F1: restored the condition that stored data must still decode correctly before a layout change ships. Smaller fixes in §A1, §B5, §B12, §B26, §C1a, §C12, §E3 and Version pins.
-- **Conditions restored after a second review round.** §C2: archive extraction also checks for symlinks that already exist in the destination. §F1: a version marker added later must be impossible as the start of an old record. §B25: every `*-unwind` ABI counts, and it carries an unwind only under `panic = "unwind"`. §B16: the `PartialOrd` tests are for `PartialOrd<Self>`; the trigger applies only to types with `Ord`. §B13: requests waiting for a full registry are bounded; the gauge rule no longer says that a skipped decrement wraps. Also §B5, §B9, §B23, §B25 (`Vec` hand-back) and §E3.
-- **Corrections after a third review round.** §C12a: writers of a single-file store need an exclusive lock on a separate, permanent lock file; `lock_shared` does not serialize them, and a lock on the file being replaced does not either. §B2: a shared `DashMap` guard conflicts only with exclusive access to its shard, not with every access. §C10: the rustls dual-provider panic depends on the feature graph and on no provider being installed, so it can appear in a member's own tests. §B5: `&T` does not assert exclusivity.
-- **Full comparison with the text before the shortening, plus a source check.** Every rule was compared with `ff2e2f9`, and doubtful claims were read at the primary source. About 20 lost conditions are restored; the other corrections are older mistakes.
-  - Data loss and unsoundness: §B3a (a failed `fsync` is not retryable on the same data) and §B18a (a borrowed view that hands out `&mut T` must be invariant, even through `&mut self`).
-  - Security: §C2 SSRF (one shared client whose resolver returns only checked addresses, so redirect hops are covered; which addresses to reject; an exception to the host allowlist for features that must reach arbitrary public hosts), Windows device names, an empty path segment, the Rust 1.81 floor for batch files; §B12 rustls signature methods, `validate_aud`, `validate_nbf`, reqwest 0.12 pinning.
-  - Checks that could not fail: §A1 yanked pins under `cargo build --locked`, and the cooldown under Cargo 1.100 without a configured age; §C10 `cargo hack` without `--workspace`; §D1a `kani::cover!`; §D3 the O(n²) test; the `cargo-semver-checks` lint level.
-  - Async: §B11 a panic in `rayon::spawn` aborts the process; §B15c where `block_on` is allowed, and what makes `futures::executor::block_on` panic; §B15e the loop with one waiter, `watch`, shutdown through a `CancellationToken`; §B23 a futurelock after the `select!`.
-  - Data: §B4 `COMMIT` in an aborted transaction, and a definite commit error; §B13 `ON CONFLICT` needs a unique index; §B20 attributes that are unsafe in positional formats, and what `flatten` buffers; §B26/§B27 float bounds, `-` on time values, `Instant` and suspend; §C12 table rows for `governor`, `glob`, `bytes`, `ipnet` and others; §F1 serializer version and features.
-  - Trigger rows, checklists and the `audit`, `fix` and `plan` commands follow the corrected rules; `plan` stops only for the three hard-block cases.
-- **Corrections after the fifth review round.** §A1: the condition that stops work on a new dependency is defined once, in the Blocking protocol (not named by the user and not verified); every new dependency is verified and listed, and an unverified one is a finding. §B7/§B20: `serde_json`'s depth limit does not protect against a recursive `untagged` enum that wraps itself. §B3: `try_join_all` does not promise to fail fast. §B15c: not every tokio primitive checks the cooperative budget. §C4: dropping a `BufWriter` does not flush the inner writer.
-- **Corrections after the sixth review round.** §B3: the cancel-safe `handle` example now keeps the `JoinHandle` with the caller, so a cancelled call loses neither the error nor the frame order; `read_to_end` and `read_to_string` have their own entries. §B4: only `40001`, `40P01` and constraint violations prove a rollback on `COMMIT`. §B14: an early `?` in the `JoinSet` gate aborts the other tasks. §B26: "debug" and "release" are defined as Cargo's default settings. §C2: a `./` archive entry is skipped, not rejected. §C7/§C10: `cargo hack` needs `--optional-deps`. §D3: the release run uses `--workspace`. §F1: appending a variant is not compatible under `rkyv`. Post-flight: the two opt-in `cargo-semver-checks` lints need `required-update = "major"`.
-- **Corrections after the seventh review round.** §A1: a new dependency is verified at its actual source — a `path`, `git` or private-registry dependency is not looked up on crates.io. §C2: a 307/308 redirect resends the request body to the new origin. §B21: a `JoinSet` dropped before its required tasks complete is on the 🔴 list.
-- **Duplicates removed.** §B22 points to §B15c for `block_on`; §D4 points to §C10 for package selection.
-- CI: the installer-change filter reads paths with `core.quotePath=false` and treats any path git still quotes as a change, so a non-ASCII file name under the installed trees triggers the installer suites.
+## [0.10.0] — 2026-12-22
+
+### Release summary
+
+**MINOR release by maintainer decision.** The text of the spec was rewritten shorter and many rules were corrected. No numbered category is added, retired or renumbered (still **59**), file names, the Node.js 24.0.0 floor and the installer entry points are unchanged. One installer behavior differs: a second install or uninstall of the same target now refuses while one is running.
+
+- **Shorter text.** `SKILL.md` and the 22 sphere files went from about 116,000 to 80,000 words. Repeated wording, histories and local probe records were cut or moved to the source ledger, long paragraphs became lists, and trigger rows route to a rule instead of restating it. Conditions lost on the way were restored by comparing every rule with the longer text.
+- **Corrections.** Several review rounds, with doubtful claims read at the primary source. Scenarios are derived from documentation and sources; nothing was compiled or run for them.
+
+### Unsoundness and data loss
+
+- §B3a: a failed `fsync` is not retryable on the same data.
+- §B18a: a borrowed view that hands out `&mut T` must be invariant, even through `&mut self`.
+- §C12a: writers of a single-file store take an exclusive lock on a separate, permanent lock file; `lock_shared` does not serialize them, and neither does a lock on the file being replaced.
+- §B4: `COMMIT` in an aborted PostgreSQL transaction returns no error; only `40001`, `40P01` and constraint violations prove a rollback.
+- §B13: `ON CONFLICT` needs a unique constraint or index.
+- §B25: `&mut self` on a cloneable handle does not protect a pointer borrowed from C.
+- §B3: the cancel-safe `handle` example keeps the `JoinHandle` with the caller.
+
+### Security
+
+- §C2: SSRF goes through one client whose resolver returns only checked addresses, with the addresses to reject listed; a 307/308 redirect resends the request body; features that must reach any public host are an explicit exception to the host allowlist. Archive extraction checks symlinks already in the destination. Windows device names, an empty path segment, and the Rust 1.81 floor for batch files. On Windows a later path component such as `C:` also discards the base.
+- §B12: rustls signature methods, `validate_aud`, `validate_nbf`, reqwest 0.12 pinning; hybrid post-quantum key exchange for new designs, stated as a precaution; no userspace RNG state shared across `fork` or a VM snapshot; never return the expected MAC in an error.
+- §A1: a new dependency is verified at its actual source; the condition that stops work on one is defined once, in the Blocking protocol. Trusted Publishing, and the sparse index for version checks.
+- `serde_json` ≥ 1.0.157 (RUSTSEC-2026-0650, -0649, -0659). The `cap-std`/`cap-primitives` affected range is below 3.4.6 and 4.0.0–4.0.2.
+
+### Checks that could not fail
+
+- §A1: `cargo build --locked` says nothing about a yanked pin, and Cargo 1.100 enforces no cooldown until a minimum age is set.
+- §C10/§D3: `cargo hack` needs `--workspace` and `--optional-deps`; the release test run needs `--workspace`.
+- §D1a: Kani succeeds with an unreachable `cover!`. §D3: an O(n²) test cannot time out under `cargo test`.
+- §D4: `pipefail` does not return the runner's status; save the whole `PIPESTATUS` array.
+- Post-flight: `-D unexpected_cfgs`; the opt-in `cargo-semver-checks` lints need `required-update = "major"`.
+
+### Async and concurrency
+
+- §B11: a panic in `rayon::spawn` aborts the process. §B15c: where `block_on` is allowed. §B15e: the loop with one waiter, `watch`, shutdown through a `CancellationToken`.
+- §B23: a futurelock after the `select!`, and from tokio 1.54 with an uncontended lock. §B3: `try_join_all` does not promise to fail fast; `read_to_end` and `read_to_string` have their own entries.
+- §B2: a shared `DashMap` guard conflicts only with exclusive access. §B21: a dropped `JoinSet` aborts its tasks. §C9: no `Span::enter` guard across `.await`.
+
+### Data, unsafe, dependencies and tests
+
+- §B6, §B15a, §B16: foreign enums without `#[non_exhaustive]`; `dyn`, `Send` and `'static` diagnosed separately; property tests for `PartialOrd`-only types and the `Borrow` contract.
+- §B7/§B20: what `serde_json`'s depth limit covers, recursive `untagged` enums, attributes that are unsafe in positional formats, what `flatten` buffers.
+- §B26/§B27/§B28: float bounds, `-` on time values, `Instant` and suspend, line splitting and truncation; "debug" and "release" mean Cargo's default settings.
+- §B5/§B25: no `transmute` between pointers and integers; C++ exceptions, `extern static`, variadic definitions, the rounding mode.
+- §C7/§C10: `build.rs` describes the host, not the target; where `default-features = false` takes effect in a workspace; the rustls dual-provider panic.
+- §C12, §E3, §F1: catalog rows for `governor`, `glob`, `bytes`, `ipnet` and others; serializer version and features change persisted bytes; calendar scheduling and ignore-aware repository walks.
+- New code-pattern trigger rows for the added rules.
+
+### Recommendations that went stale
+
+rustls ≥ 0.23.47 (≥ 0.23.48 for a post-quantum exchange that does not depend on features); `zip` ≥ 9.0.5 needs the opt-in header check as well; `astral-tokio-tar`, `chrono` and `chrono-tz` are unmaintained and no longer offered; `ring` is no longer a default choice; floors for hyper, `walkdir`, `url`, `pulldown-cmark`, `backon`, `ammonia` and cargo-nextest; `try_update` replaces the deprecated `fetch_update`; `{:?}` output changed in Rust 1.98 and 1.99.
+
+### Commands, audit workflow, installers, CI
+
+- `audit` covers tests, `build.rs`, manifests, the lockfile and CI files by default; `plan` stops only for the three hard-block cases.
+- The audit workflow checks each slicer answer against per-sphere row counts, so a slice with missing rows no longer counts as complete.
+- Node installers: one lock per target, held from recovery through the last cleanup step, with transaction directories named by target. A live transaction makes a second install or uninstall refuse instead of rolling it back; another target in the same parent directory is left alone; a lock left by a crashed process is taken over. Created-directory cleanup removes only ancestors of the installer's own paths.
+- CI: the installer-change filter reads non-ASCII paths correctly.
+
+**Held text.** The hold that waits for `sefer-alloc` 0.3.0 stays: 0.3.0 is not published.
+
+**Release evidence.** The publish workflow requires a successful CI run for the exact release commit in which every job, including the installer suites, ran. The release-version recovery calibration was not re-run: its scripts are unchanged since 0.9.0.
 
 **Net tooling state.** The fixture suite has 500 controls. The installer recovery harness adds a `--concurrency` mode for the Node installers and a damaged-manifest case to `--foreign-preserve`; these sit outside the numbered fixture total.
 
